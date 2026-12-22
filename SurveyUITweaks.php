@@ -53,10 +53,20 @@ class SurveyUITweaks extends \ExternalModules\AbstractExternalModule
         // Only call if on a survey page
         if (PAGE != 'surveys/index.php') return;
 
+        if (empty($_GET['s']) || !is_string($_GET['s'])) return;
         $hash = preg_replace("/[^a-zA-Z0-9]+/", "", $_GET['s']);
-        $q = $this->query('select rs.form_name from redcap_surveys rs
-            join redcap_surveys_participants rsp on rs.survey_id = rsp.survey_id
-            where rsp.hash = ?', $hash);
+        if ($hash === '') return;
+
+        $project_id = $this->getProjectId();
+        if (!empty($project_id)) {
+            $q = $this->query('select rs.form_name from redcap_surveys rs
+                join redcap_surveys_participants rsp on rs.survey_id = rsp.survey_id
+                where rsp.hash = ? and rs.project_id = ?', [$hash, $project_id]);
+        } else {
+            $q = $this->query('select rs.form_name from redcap_surveys rs
+                join redcap_surveys_participants rsp on rs.survey_id = rsp.survey_id
+                where rsp.hash = ?', [$hash]);
+        }
 
         $row = $q->fetch_assoc();
         if (empty($row['form_name'])) return;
@@ -155,6 +165,54 @@ class SurveyUITweaks extends \ExternalModules\AbstractExternalModule
     ## ACTUAL TWEAK FUNCTIONS - ADD MORE TO YOUR HEART'S CONTENT!
 
     /**
+     * Detect whether the current request is served over HTTPS (including reverse proxies).
+     * @return bool
+     */
+    private function isHttpsRequest(): bool
+    {
+        if (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off') {
+            return true;
+        }
+        if (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443) {
+            return true;
+        }
+        if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) {
+            $proto = strtolower(trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_PROTO'])[0]));
+            if ($proto === 'https') {
+                return true;
+            }
+        }
+        if (defined('APP_PATH_WEBROOT_FULL') && stripos(APP_PATH_WEBROOT_FULL, 'https://') === 0) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Set a REDCap survey login cookie with Secure (on HTTPS), HttpOnly, and SameSite=Lax.
+     * @param string $name
+     * @param string $value
+     * @param int $expires
+     * @return void
+     */
+    private function setSurveyLoginCookie(string $name, string $value, int $expires): void
+    {
+        $secure = $this->isHttpsRequest();
+        if (PHP_VERSION_ID >= 70300) {
+            setcookie($name, $value, [
+                'expires'  => $expires,
+                'path'     => '/',
+                'domain'   => '',
+                'secure'   => $secure,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]);
+        } else {
+            setcookie($name, $value, $expires, '/; samesite=Lax', '', $secure, true);
+        }
+    }
+
+    /**
      * This will do a login when the specified survey is saved.
      */
     function surveyLoginOnSave() {
@@ -163,27 +221,47 @@ class SurveyUITweaks extends \ExternalModules\AbstractExternalModule
         global $password_algo, $salt;
         $record = $this->record;
 
-        // Skip if surveyLogin is not enabled
+        // Skip if surveyLogin is not enabled or required cookie context is incomplete
         if (! Survey::surveyLoginEnabled()) return;
+        if (empty($project_id) || empty($record) || empty($password_algo) || empty($salt)) return;
 
         // Add cookie to preserve the respondent's login "session" across multiple surveys in a project
         // Use salt2 from GLOBALS as REDCap does in the survey login code (surveys/index.php line ~1381)
-        $hash_value = hash($password_algo, "$project_id|$record|$salt|{$GLOBALS['salt2']}");
-        setcookie('survey_login_pid'.$project_id, $hash_value,
-                  time()+(Survey::getSurveyLoginAutoLogoutTimer()*60), '/', '', false, true);
+        $salt2 = $GLOBALS['salt2'] ?? '';
+        $hash_value = hash($password_algo, "$project_id|$record|$salt|$salt2");
+        $this->setSurveyLoginCookie(
+            'survey_login_pid' . $project_id,
+            $hash_value,
+            time() + (Survey::getSurveyLoginAutoLogoutTimer() * 60)
+        );
         // Add second cookie that expires when the browser is closed (BOTH cookies must exist to auto-login respondent)
-        setcookie('survey_login_session_pid'.$project_id, $hash_value, 0, '/', '', false, true);
+        $this->setSurveyLoginCookie('survey_login_session_pid' . $project_id, $hash_value, 0);
 
     }
 
     /**
      * Bypass survey login for first-time submissions when survey_login_on_save is enabled.
-     * This sets the survey login cookies BEFORE the survey is rendered so the login dialog is skipped.
+     *
+     * Note: REDCap's Survey Login cookies (survey_login_pid* / survey_login_session_pid*) are
+     * inherently project-wide (keyed by project_id|record|salt|salt2). To prevent minting
+     * project-wide cookies for already-submitted records, Save & Return drafts, repeat
+     * instances, or mismatched hashes, this method fails closed unless ALL checks pass:
+     * - GET request and not a return-code flow (?__return)
+     * - hash belongs to this project and instrument and is a participant (non-public) link
+     * - no response row for this participant_id has first_submit_time, completion_time, or return_code
+     * - exactly one non-empty record is associated with this participant_id
+     * - that record has NO submitted or completed survey response anywhere in this project
+     *
      * @param string $instrument The form/instrument name
      * @param string $hash The survey hash
      */
     function bypassSurveyLoginForFirstSubmission($instrument, $hash) {
         $project_id = $this->getProjectId();
+
+        // Fail closed on missing context, non-GET requests, or Save & Return flows
+        if (empty($project_id) || empty($instrument) || empty($hash)) return;
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') return;
+        if (isset($_GET['__return'])) return;
 
         // Skip if survey login is not enabled at project level
         if (! Survey::surveyLoginEnabled()) return;
@@ -199,59 +277,77 @@ class SurveyUITweaks extends \ExternalModules\AbstractExternalModule
 
         if (!$surveyLoginOnSaveEnabled) return;
 
-        // Get participant_id from hash
+        // Verify the hash belongs to this project and instrument and retrieve participant info
         $q = $this->query('select rsp.participant_id, rsp.participant_email
             from redcap_surveys_participants rsp
-            where rsp.hash = ?', $hash);
+            join redcap_surveys rs on rs.survey_id = rsp.survey_id
+            where rsp.hash = ? and rs.project_id = ? and rs.form_name = ?', [$hash, $project_id, $instrument]);
         $row = $q->fetch_assoc();
 
         if (empty($row['participant_id'])) return;
         $participant_id = $row['participant_id'];
 
-        // Skip for public surveys (participant_email is null for public survey links)
+        // Skip for public surveys (participant_email is null/empty for public survey links)
         if (empty($row['participant_email'])) return;
 
-        // Check if a response already exists and has been submitted (first_submit_time is not null)
-        $q2 = $this->query('select rsr.response_id, rsr.first_submit_time, rsr.record
+        // Inspect ALL response rows for this participant_id (avoid LIMIT 1 bypassing a submitted row)
+        $q2 = $this->query('select rsr.response_id, rsr.first_submit_time, rsr.completion_time, rsr.return_code, rsr.record
             from redcap_surveys_response rsr
-            where rsr.participant_id = ?
-            limit 1', $participant_id);
-        $response = $q2->fetch_assoc();
+            where rsr.participant_id = ?', [$participant_id]);
 
-        // If there's no response yet OR if first_submit_time is null (never submitted),
-        // this is a first-time submission - set cookies to bypass login
-        if (empty($response) || empty($response['first_submit_time'])) {
-            // We need to get the record name to set the cookies properly
-            // If no response exists, we won't have a record yet, but that's OK -
-            // in that case the survey login check won't trigger anyway (no record in participant table)
-
-            // Get record from participant table if response exists
-            if (!empty($response['record'])) {
-                $record = $response['record'];
-
-                global $password_algo, $salt;
-
-                // Check if cookies already exist (user might be refreshing page)
-                $cookie_name = 'survey_login_pid' . $project_id;
-                $session_cookie_name = 'survey_login_session_pid' . $project_id;
-
-                // Only set cookies if they don't already exist
-                if (!isset($_COOKIE[$cookie_name]) || !isset($_COOKIE[$session_cookie_name])) {
-                    $this->emDebug("Bypassing survey login for first submission on instrument: $instrument, record: $record");
-
-                    // Set cookies to bypass survey login
-                    // Use salt2 from GLOBALS as REDCap does in the survey login code
-                    $hash_value = hash($password_algo, "$project_id|$record|$salt|{$GLOBALS['salt2']}");
-
-                    setcookie($cookie_name, $hash_value,
-                              time()+(Survey::getSurveyLoginAutoLogoutTimer()*60), '/', '', false, true);
-                    setcookie($session_cookie_name, $hash_value, 0, '/', '', false, true);
-
-                    // Also set in $_COOKIE so it's available immediately without page refresh
-                    $_COOKIE[$cookie_name] = $hash_value;
-                    $_COOKIE[$session_cookie_name] = $hash_value;
-                }
+        $records = [];
+        while ($respRow = $q2->fetch_assoc()) {
+            // Fail closed if any response has been submitted, completed, or saved with a return code
+            if (!empty($respRow['first_submit_time']) || !empty($respRow['completion_time']) || !empty($respRow['return_code'])) {
+                return;
             }
+            if (!empty($respRow['record'])) {
+                $records[(string)$respRow['record']] = true;
+            }
+        }
+
+        // Only proceed when associated with exactly one concrete record
+        if (count($records) !== 1) return;
+        $record = (string)array_key_first($records);
+
+        // Fail closed if this record already has ANY submitted/completed survey response in the project
+        $q3 = $this->query('select 1
+            from redcap_surveys_response rsr
+            join redcap_surveys_participants rsp on rsp.participant_id = rsr.participant_id
+            join redcap_surveys rs on rs.survey_id = rsp.survey_id
+            where rs.project_id = ? and rsr.record = ?
+              and (rsr.first_submit_time is not null or rsr.completion_time is not null)
+            limit 1', [$project_id, $record]);
+        if ($q3->fetch_assoc()) {
+            return;
+        }
+
+        global $password_algo, $salt;
+        if (empty($password_algo) || empty($salt)) return;
+
+        // Check if cookies already exist (user might be refreshing page)
+        $cookie_name = 'survey_login_pid' . $project_id;
+        $session_cookie_name = 'survey_login_session_pid' . $project_id;
+
+        // Only set cookies if they don't already exist
+        if (!isset($_COOKIE[$cookie_name]) || !isset($_COOKIE[$session_cookie_name])) {
+            $this->emDebug("Bypassing survey login for first submission on instrument: $instrument, record: $record");
+
+            // Set cookies to bypass survey login
+            // Use salt2 from GLOBALS as REDCap does in the survey login code
+            $salt2 = $GLOBALS['salt2'] ?? '';
+            $hash_value = hash($password_algo, "$project_id|$record|$salt|$salt2");
+
+            $this->setSurveyLoginCookie(
+                $cookie_name,
+                $hash_value,
+                time() + (Survey::getSurveyLoginAutoLogoutTimer() * 60)
+            );
+            $this->setSurveyLoginCookie($session_cookie_name, $hash_value, 0);
+
+            // Also set in $_COOKIE so it's available immediately without page refresh
+            $_COOKIE[$cookie_name] = $hash_value;
+            $_COOKIE[$session_cookie_name] = $hash_value;
         }
     }
 
