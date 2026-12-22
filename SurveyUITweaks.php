@@ -223,7 +223,7 @@ class SurveyUITweaks extends \ExternalModules\AbstractExternalModule
 
         // Skip if surveyLogin is not enabled or required cookie context is incomplete
         if (! Survey::surveyLoginEnabled()) return;
-        if (empty($project_id) || empty($record) || empty($password_algo) || empty($salt)) return;
+        if (empty($project_id) || $record === null || (string)$record === '' || empty($password_algo) || empty($salt)) return;
 
         // Add cookie to preserve the respondent's login "session" across multiple surveys in a project
         // Use salt2 from GLOBALS as REDCap does in the survey login code (surveys/index.php line ~1381)
@@ -301,14 +301,15 @@ class SurveyUITweaks extends \ExternalModules\AbstractExternalModule
             if (!empty($respRow['first_submit_time']) || !empty($respRow['completion_time']) || !empty($respRow['return_code'])) {
                 return;
             }
-            if (!empty($respRow['record'])) {
+            if (isset($respRow['record']) && (string)$respRow['record'] !== '') {
                 $records[(string)$respRow['record']] = true;
             }
         }
 
         // Only proceed when associated with exactly one concrete record
         if (count($records) !== 1) return;
-        $record = (string)array_key_first($records);
+        reset($records);
+        $record = (string)key($records);
 
         // Fail closed if this record already has ANY submitted/completed survey response in the project
         $q3 = $this->query('select 1
